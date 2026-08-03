@@ -1,0 +1,13 @@
+[] proper phone connecting within the app (via wireless debugging (QR or code) or usb debugging)
+[] settings page
+| [] app lock feature to only use an app after inputting phone's or a custom password/pin
+| [] bitrate + fps caps
+| [] kb and mouse grabbing toggles
+| [] clipboard sync toggle
+| [] audio passthrough toggle
+| [] auto .desktop creation for pinned apps
+| [] app listing options (grid, list, sizes, sort)
+| [] toggle minimizing main window upon app launched
+[] fix bug where after using the software the back gestures cant be used on phone until forefully crashing systemui or rebooting
+[] add support for multiple phones connection
+[] better UI

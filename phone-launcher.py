@@ -909,49 +909,28 @@ class PhoneWindow(Adw.ApplicationWindow):
     # ── Connection logic ───────────────────────────────────────────
 
     def _try_auto_connect(self) -> None:
-        """Try to auto-connect on startup. USB first, then wireless reconnect."""
+        """Auto-connect if exactly one device is available."""
         _log('auto_connect: starting')
-        # 1. Check USB devices
         devs = _devices()
-        usb_ready = [(s, st, m) for s, st, m in devs if st == 'device' and ':' not in s]
-        if len(usb_ready) > 1:
-            self._show_device_picker(usb_ready)
-            return
-        if usb_ready:
-            serial, _, model = usb_ready[0]
-            _log(f'auto_connect: USB device {serial}')
+        ready = [(s, st, m) for s, st, m in devs if st == 'device']
+        if len(ready) == 1:
+            serial, _, model = ready[0]
+            _log(f'auto_connect: single device {serial}')
             self._connect_to(serial, model)
             return
-        # Check for unauthorized USB
-        if any(d[1] == 'unauthorized' and ':' not in d[0] for d in devs):
+        if any(d[1] == 'unauthorized' for d in devs):
             self._toast('Phone found. Accept the USB debugging prompt on your phone.')
-            return
-
-        # 2. Try wireless reconnect to last device
-        if state.last_serial and ':' in state.last_serial:
-            _log(f'auto_connect: trying wireless reconnect to {state.last_serial}')
-            out, err, rc = _adb(['connect', state.last_serial])
-            if rc == 0 and 'connected' in out.lower():
-                _log(f'auto_connect: wireless reconnect succeeded')
-                self._connect_to(state.last_serial, '')
-                return
-            _log(f'auto_connect: wireless reconnect failed: {err or out}')
 
     def _show_connect(self, *_args) -> None:
-        _log('_show_connect: creating dialog')
+        _log('_show_connect: opening device list')
         try:
-            dlg = ConnectDialog(self)
-            _log('_show_connect: dialog created, presenting')
+            dlg = DeviceListDialog(self)
             dlg.present(self)
         except Exception as e:
             _log(f'_show_connect ERROR: {e}')
             import traceback
             _log(traceback.format_exc())
             self._toast(f'Error: {e}')
-
-    def _show_device_picker(self, devices: list[tuple[str, str, str]]) -> None:
-        dlg = DevicePickerDialog(self, devices)
-        dlg.present(self)
 
     def _connect_to(self, serial: str, model: str) -> None:
         _log(f'connect_to: {serial} model={model}')
@@ -1346,339 +1325,129 @@ class PhoneWindow(Adw.ApplicationWindow):
 
 
 # ═══════════════════════════════════════════════════════════════════════
-#  Connection System — USB + Wireless (Android 11+)
+#  Connection — simple device list from `adb devices`
 # ═══════════════════════════════════════════════════════════════════════
 
-class ConnectDialog(Adw.Dialog):
-    """Two-tab dialog: USB Auto Detect and Wireless Pairing."""
+class DeviceListDialog(Adw.Dialog):
+    """Shows all devices ADB can see. Pick one to connect."""
 
     def __init__(self, parent: PhoneWindow):
         super().__init__()
-        _log('ConnectDialog: init start')
         self._parent = parent
         self.set_title('Connect Phone')
-        self.set_content_width(520)
-        self.set_content_height(560)
-
-        stack = Adw.ViewStack()
-        stack.set_vexpand(True)
-        _log('ConnectDialog: ViewStack created')
-
-        stack.add_titled_with_icon(
-            self._make_usb_page(), 'usb', 'USB', 'phone-symbolic')
-        _log('ConnectDialog: USB page added')
-        stack.add_titled_with_icon(
-            self._make_wireless_page(), 'wireless', 'Wireless', 'wifi-symbolic')
-        _log('ConnectDialog: Wireless page added')
-
-        sw = Adw.ViewSwitcher()
-        sw.set_stack(stack)
-        sw.set_policy(Adw.ViewSwitcherPolicy.WIDE)
-
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        box.append(sw)
-        box.append(stack)
-        box.set_vexpand(True)
-        self.set_child(box)
-        _log('ConnectDialog: init complete, starting USB scan')
-        self._start_usb_scan()
-
-    # ── USB Auto Detect ──────────────────────────────────────────
-
-    def _make_usb_page(self) -> Gtk.Widget:
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        page.set_margin_top(20)
-        page.set_margin_bottom(16)
-        page.set_margin_start(24)
-        page.set_margin_end(24)
-
-        heading = Gtk.Label(label='USB Connected Device')
-        heading.add_css_class('title-4')
-        heading.set_halign(Gtk.Align.CENTER)
-        page.append(heading)
-
-        desc = Gtk.Label(
-            label='Enable USB debugging on your phone and accept the RSA prompt.')
-        desc.set_wrap(True)
-        desc.set_halign(Gtk.Align.CENTER)
-        desc.add_css_class('dim-label')
-        desc.set_margin_bottom(16)
-        page.append(desc)
-
-        self._usb_list = Gtk.ListBox()
-        self._usb_list.set_selection_mode(Gtk.SelectionMode.NONE)
-        self._usb_list.add_css_class('boxed-list')
-        page.append(self._usb_list)
-
-        self._scan_spinner = Gtk.Spinner()
-        self._scan_spinner.set_halign(Gtk.Align.CENTER)
-        self._scan_spinner.set_margin_top(12)
-        self._scan_spinner.set_size_request(16, 16)
-        page.append(self._scan_spinner)
-
-        self._scan_status = Gtk.Label(label='Scanning\u2026')
-        self._scan_status.set_halign(Gtk.Align.CENTER)
-        self._scan_status.add_css_class('dim-label')
-        self._scan_status.set_margin_top(4)
-        page.append(self._scan_status)
-
-        rescan = Gtk.Button(label='Rescan')
-        rescan.set_halign(Gtk.Align.CENTER)
-        rescan.set_margin_top(8)
-        rescan.add_css_class('flat')
-        rescan.connect('clicked', lambda b: self._start_usb_scan())
-        page.append(rescan)
-
-        return page
-
-    def _start_usb_scan(self) -> None:
-        self._scan_spinner.start()
-        self._scan_status.set_label('Scanning\u2026')
-        for row in list(self._usb_list):
-            self._usb_list.remove(row)
-
-        def scan() -> None:
-            for i in range(20):
-                devs = _devices()
-                for serial, dev_state, model in devs:
-                    name = _device_prop(serial, 'ro.product.model') or model or serial
-                    GLib.idle_add(self._add_usb_row, serial, name, dev_state)
-                if any(d[1] == 'device' for d in devs):
-                    GLib.idle_add(lambda: self._scan_status.set_label('Device found'))
-                    GLib.idle_add(self._scan_spinner.stop)
-                    return
-                time.sleep(0.5)
-            GLib.idle_add(lambda: self._scan_status.set_label('No devices found'))
-            GLib.idle_add(self._scan_spinner.stop)
-
-        threading.Thread(target=scan, daemon=True).start()
-
-    def _add_usb_row(self, serial: str, name: str, dev_state: str) -> None:
-        row_b = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        row_b.set_margin_top(10)
-        row_b.set_margin_bottom(10)
-        row_b.set_margin_start(12)
-        row_b.set_margin_end(12)
-        icon = Gtk.Image.new_from_icon_name('phone-symbolic')
-        icon.set_pixel_size(28)
-        row_b.append(icon)
-        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-        lbl = Gtk.Label(label=name, xalign=0)
-        lbl.add_css_class('body')
-        vb.append(lbl)
-        state_map = {'device': 'Ready', 'unauthorized': 'Accept prompt on phone'}
-        sub = Gtk.Label(label=f'{serial}  \u00b7  {state_map.get(dev_state, dev_state)}', xalign=0)
-        sub.add_css_class('caption')
-        sub.set_opacity(0.55)
-        vb.append(sub)
-        row_b.append(vb)
-        if dev_state == 'device':
-            btn = Gtk.Button(label='Connect')
-            btn.add_css_class('suggested-action')
-            btn.connect('clicked', lambda b, s=serial: (
-                self.close(), self._parent._connect_to(s, '')))
-            row_b.append(btn)
-        self._usb_list.append(row_b)
-
-    # ── Wireless Pairing (Android 11+) ───────────────────────────
-
-    def _make_wireless_page(self) -> Gtk.Widget:
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        page.set_margin_top(20)
-        page.set_margin_bottom(16)
-        page.set_margin_start(24)
-        page.set_margin_end(24)
-
-        heading = Gtk.Label(label='Wireless Debugging')
-        heading.add_css_class('title-4')
-        heading.set_halign(Gtk.Align.CENTER)
-        page.append(heading)
-
-        desc = Gtk.Label(
-            label='Phone: Developer options \u2192 Wireless debugging\n'
-                  'Two steps: Pair first, then connect.',
-            wrap=True, justify=Gtk.Justification.CENTER)
-        desc.set_halign(Gtk.Align.CENTER)
-        desc.add_css_class('dim-label')
-        desc.set_margin_bottom(16)
-        page.append(desc)
-
-        # Step 1: Pair
-        step1_label = Gtk.Label(label='Step 1: Pair with pairing code')
-        step1_label.add_css_class('heading')
-        step1_label.set_halign(Gtk.Align.START)
-        step1_label.set_margin_bottom(6)
-        page.append(step1_label)
-
-        pair_group = Adw.PreferencesGroup()
-        self._pair_ip_row = Adw.EntryRow(title='IP Address')
-        self._pair_ip_row.set_placeholder_text('192.168.1.42')
-        pair_group.add(self._pair_ip_row)
-        self._pair_port_row = Adw.EntryRow(title='Pairing Port')
-        self._pair_port_row.set_placeholder_text('39673')
-        pair_group.add(self._pair_port_row)
-        self._pair_code_row = Adw.EntryRow(title='Pairing Code')
-        self._pair_code_row.set_placeholder_text('123456')
-        pair_group.add(self._pair_code_row)
-        page.append(pair_group)
-
-        pair_btn = Gtk.Button(label='Pair')
-        pair_btn.add_css_class('suggested-action')
-        pair_btn.set_halign(Gtk.Align.CENTER)
-        pair_btn.set_margin_top(12)
-        pair_btn.connect('clicked', self._on_pair)
-        page.append(pair_btn)
-
-        self._pair_status = Gtk.Label(label='')
-        self._pair_status.set_halign(Gtk.Align.CENTER)
-        self._pair_status.add_css_class('dim-label')
-        self._pair_status.set_margin_top(6)
-        page.append(self._pair_status)
-
-        # Step 2: Connect
-        step2_label = Gtk.Label(label='Step 2: Connect')
-        step2_label.add_css_class('heading')
-        step2_label.set_halign(Gtk.Align.START)
-        step2_label.set_margin_top(20)
-        step2_label.set_margin_bottom(6)
-        page.append(step2_label)
-
-        conn_group = Adw.PreferencesGroup()
-        self._conn_ip_row = Adw.EntryRow(title='IP Address')
-        self._conn_ip_row.set_placeholder_text('192.168.1.42')
-        conn_group.add(self._conn_ip_row)
-        self._conn_port_row = Adw.EntryRow(title='Connect Port')
-        self._conn_port_row.set_placeholder_text('44017')
-        conn_group.add(self._conn_port_row)
-        page.append(conn_group)
-
-        conn_btn = Gtk.Button(label='Connect')
-        conn_btn.add_css_class('suggested-action')
-        conn_btn.set_halign(Gtk.Align.CENTER)
-        conn_btn.set_margin_top(12)
-        conn_btn.connect('clicked', self._on_wireless_connect)
-        page.append(conn_btn)
-
-        note = Gtk.Label(
-            label='The pairing port and connect port are different.\n'
-                  'Find them on the Wireless debugging screen.',
-            wrap=True, justify=Gtk.Justification.CENTER)
-        note.add_css_class('dim-label')
-        note.set_halign(Gtk.Align.CENTER)
-        note.set_margin_top(12)
-        page.append(note)
-
-        return page
-
-    def _on_pair(self, btn: Gtk.Button) -> None:
-        ip = self._pair_ip_row.get_text().strip()
-        port = self._pair_port_row.get_text().strip()
-        code = self._pair_code_row.get_text().strip()
-        if not ip or not port or not code:
-            self._pair_status.set_label('Fill in IP, port, and code')
-            return
-        self._pair_status.set_label('Pairing\u2026')
-        btn.set_sensitive(False)
-
-        def pair() -> None:
-            out, err, rc = _adb(['pair', f'{ip}:{port}', code])
-            if rc != 0:
-                GLib.idle_add(lambda: self._pair_status.set_label(f'Failed: {err or out}'))
-                GLib.idle_add(lambda: btn.set_sensitive(True))
-                return
-            GLib.idle_add(lambda: self._pair_status.set_label('Paired! Now connect.'))
-            GLib.idle_add(lambda: btn.set_sensitive(True))
-            # Auto-fill connect IP
-            GLib.idle_add(lambda: self._conn_ip_row.set_text(ip))
-
-        threading.Thread(target=pair, daemon=True).start()
-
-    def _on_wireless_connect(self, btn: Gtk.Button) -> None:
-        ip = self._conn_ip_row.get_text().strip()
-        port = self._conn_port_row.get_text().strip()
-        if not ip or not port:
-            self._parent._toast('Fill in IP and port')
-            return
-        self.close()
-        self._parent._show_connecting()
-
-        def connect() -> None:
-            out, err, rc = _adb(['connect', f'{ip}:{port}'])
-            if rc != 0 or 'connected' not in out.lower():
-                GLib.idle_add(self._parent._toast, f'Connect failed: {err or out}')
-                GLib.idle_add(self._parent._show_disconnected)
-                return
-            # Find the device
-            time.sleep(0.5)
-            for s, st, m in _devices():
-                if st == 'device' and (s == f'{ip}:{port}' or s == ip):
-                    GLib.idle_add(self._parent._connect_to, s, m)
-                    return
-            GLib.idle_add(self._parent._toast, 'Connected but device not found')
-            GLib.idle_add(self._parent._show_disconnected)
-
-        threading.Thread(target=connect, daemon=True).start()
-
-
-class DevicePickerDialog(Adw.Dialog):
-    """Picker for multiple connected devices."""
-
-    def __init__(self, parent: PhoneWindow, devices: list[tuple[str, str, str]]):
-        super().__init__()
-        self._parent = parent
-        self.set_title('Select Device')
-        self.set_content_width(420)
-        self.set_content_height(400)
+        self.set_content_width(440)
+        self.set_content_height(420)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         box.set_margin_top(16)
         box.set_margin_bottom(16)
         box.set_margin_start(20)
         box.set_margin_end(20)
+        self.set_child(box)
 
-        heading = Gtk.Label(label=f'{len(devices)} devices found')
+        # Heading
+        heading = Gtk.Label(label='Select a device')
         heading.add_css_class('title-3')
         heading.set_halign(Gtk.Align.CENTER)
         heading.set_margin_bottom(12)
         box.append(heading)
 
-        list_box = Gtk.ListBox()
-        list_box.set_selection_mode(Gtk.SelectionMode.NONE)
-        list_box.add_css_class('boxed-list')
+        # Device list
+        self._list_box = Gtk.ListBox()
+        self._list_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        self._list_box.add_css_class('boxed-list')
+        box.append(self._list_box)
+
+        # Empty state
+        self._empty = Gtk.Label(label='No devices found')
+        self._empty.add_css_class('dim-label')
+        self._empty.set_halign(Gtk.Align.CENTER)
+        self._empty.set_margin_top(24)
+        self._empty.set_visible(False)
+        box.append(self._empty)
+
+        # Spinner
+        self._spinner = Gtk.Spinner()
+        self._spinner.set_halign(Gtk.Align.CENTER)
+        self._spinner.set_margin_top(12)
+        box.append(self._spinner)
+
+        # Rescan button
+        rescan = Gtk.Button(label='Rescan')
+        rescan.set_halign(Gtk.Align.CENTER)
+        rescan.add_css_class('flat')
+        rescan.set_margin_top(8)
+        rescan.connect('clicked', lambda b: self._scan())
+        box.append(rescan)
+
+        self._scan()
+
+    def _scan(self) -> None:
+        # Clear previous
+        for row in list(self._list_box):
+            self._list_box.remove(row)
+        self._empty.set_visible(False)
+        self._spinner.start()
+
+        def do_scan() -> None:
+            devs = _devices()
+            ready = [(s, st, m) for s, st, m in devs if st in ('device', 'unauthorized')]
+            GLib.idle_add(self._populate, ready)
+
+        threading.Thread(target=do_scan, daemon=True).start()
+
+    def _populate(self, devices: list[tuple[str, str, str]]) -> None:
+        self._spinner.stop()
+
+        if not devices:
+            self._empty.set_visible(True)
+            return
 
         for serial, dev_state, model in devices:
-            name = _device_prop(serial, 'ro.product.model') or model or serial
-            row = self._make_device_row(serial, name, dev_state)
-            list_box.append(row)
+            # Resolve model name if we only have serial
+            name = model
+            if not name and dev_state == 'device':
+                name = _device_prop(serial, 'ro.product.model')
+            name = name or serial
 
-        box.append(list_box)
-        self.set_child(box)
+            row = self._make_row(serial, name, dev_state)
+            self._list_box.append(row)
 
-    def _make_device_row(self, serial: str, name: str, dev_state: str) -> Gtk.Widget:
+    def _make_row(self, serial: str, name: str, dev_state: str) -> Gtk.Widget:
         row_b = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         row_b.set_margin_top(10)
         row_b.set_margin_bottom(10)
         row_b.set_margin_start(12)
         row_b.set_margin_end(12)
+
         icon = Gtk.Image.new_from_icon_name('phone-symbolic')
         icon.set_pixel_size(28)
         row_b.append(icon)
+
         vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
         lbl = Gtk.Label(label=name, xalign=0)
         lbl.add_css_class('body')
         vb.append(lbl)
-        state_map = {'device': 'Ready', 'unauthorized': 'Accept prompt on phone'}
-        sub = Gtk.Label(label=f'{serial}  \u00b7  {state_map.get(dev_state, dev_state)}', xalign=0)
+
+        state_labels = {
+            'device': 'Ready',
+            'unauthorized': 'Accept prompt on phone',
+        }
+        sub_text = f'{serial}  \u00b7  {state_labels.get(dev_state, dev_state)}'
+        sub = Gtk.Label(label=sub_text, xalign=0)
         sub.add_css_class('caption')
         sub.set_opacity(0.55)
         vb.append(sub)
+
         row_b.append(vb)
+
         if dev_state == 'device':
             btn = Gtk.Button(label='Connect')
             btn.add_css_class('suggested-action')
-            btn.connect('clicked', lambda b, s=serial: (
-                self.close(), self._parent._connect_to(s, '')))
+            btn.connect('clicked', lambda b, s=serial, n=name: (
+                self.close(), self._parent._connect_to(s, n)))
             row_b.append(btn)
+
         return row_b
 
 

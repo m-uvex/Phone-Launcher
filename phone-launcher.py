@@ -653,6 +653,7 @@ class PhoneWindow(Adw.ApplicationWindow):
         self._launching: set[str] = set()
         self._icon_queue: set[str] = set()
         self._search_debounce_id = 0
+        self._scrcpy_procs: list[subprocess.Popen] = []
 
         # ── Build UI ──────────────────────────────────────────────
         toaster = Adw.ToastOverlay()
@@ -669,6 +670,9 @@ class PhoneWindow(Adw.ApplicationWindow):
         self._apply_css()
         self._show_disconnected()
         GLib.idle_add(self._try_auto_connect)
+
+        # Handle window close — cleanup scrcpy processes
+        self.connect('close-request', self._on_close)
 
     # ── Header ────────────────────────────────────────────────────
 
@@ -936,8 +940,12 @@ class PhoneWindow(Adw.ApplicationWindow):
         _log(f'connect_to: {serial} model={model}')
         self._serial = serial
         self._device_name = model or serial
-        self._show_connecting()
-
+        
+        # Show connected state immediately with minimal info
+        self._show_connected()
+        self._toast('Loading apps...')
+        
+        # Load full device info and apps in background
         def gather() -> None:
             try:
                 name = _device_prop(serial, 'ro.product.model') or model or serial
@@ -947,8 +955,7 @@ class PhoneWindow(Adw.ApplicationWindow):
                 count = len(apps)
             except Exception as e:
                 _log(f'gather ERROR: {e}')
-                GLib.idle_add(lambda: self._toast(f'Failed: {e}'))
-                GLib.idle_add(self._show_disconnected)
+                GLib.idle_add(lambda: self._toast(f'Failed to load device info: {e}'))
                 return
 
             def finalize() -> None:
@@ -959,18 +966,20 @@ class PhoneWindow(Adw.ApplicationWindow):
                 self._batt_status = batt_status
                 self._app_count = count
                 self._all_apps = apps
-                self._show_connected()
+                self._update_dashboard()
                 self._rebuild_apps()
                 self._start_polling()
                 state.last_serial = serial
                 state.last_ip = ip
                 state.save()
+                self._toast(f'Loaded {count} apps')
 
             GLib.idle_add(finalize)
 
         threading.Thread(target=gather, daemon=True).start()
 
     def _disconnect(self, *_args) -> None:
+        self._cleanup_scrcpy()
         if self._serial and ':' in self._serial:
             _adb(['disconnect', self._serial])
         self._stop_polling()
@@ -978,6 +987,54 @@ class PhoneWindow(Adw.ApplicationWindow):
         self._toast('Disconnected')
         state.last_ip = ''
         state.save()
+
+    def _on_close(self, *_args) -> bool:
+        self._cleanup_scrcpy()
+        return False  # Allow close to proceed
+
+    def _cleanup_scrcpy(self) -> None:
+        """Terminate all running scrcpy processes and clean up virtual displays."""
+        # Kill scrcpy processes
+        for proc in self._scrcpy_procs[:]:
+            try:
+                if proc.poll() is None:  # Still running
+                    _log(f'cleanup: terminating scrcpy pid={proc.pid}')
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        _log(f'cleanup: killing scrcpy pid={proc.pid}')
+                        proc.kill()
+            except Exception as e:
+                _log(f'cleanup: error killing scrcpy: {e}')
+        self._scrcpy_procs.clear()
+        
+        # Clean up virtual displays
+        self._cleanup_virtual_displays()
+    
+    def _cleanup_virtual_displays(self) -> None:
+        """Clean up virtual displays on the phone (if any)."""
+        if not self._serial:
+            return
+        
+        try:
+            _log('cleanup: querying virtual displays')
+            # Get list of all displays
+            out, err, rc = _adb(['-s', self._serial, 'shell', 'dumpsys', 'display'])
+            if rc == 0 and out:
+                # Find virtual display IDs (they have uniqueId like "virtual:X,...")
+                import re
+                display_ids = re.findall(r'uniqueId=(\d+)', out)
+                _log(f'cleanup: found display IDs: {display_ids}')
+                
+                # Try to destroy virtual displays (skip ID 0 and 1 which are built-in)
+                for display_id in display_ids:
+                    if display_id not in ('0', '1'):
+                        _log(f'cleanup: destroying display {display_id}')
+                        _adb(['-s', self._serial, 'shell', 'cmd', 'display', 'destroy', display_id])
+                        
+        except Exception as e:
+            _log(f'cleanup: error destroying displays: {e}')
 
     # ── Polling ────────────────────────────────────────────────────
 
@@ -1138,22 +1195,22 @@ class PhoneWindow(Adw.ApplicationWindow):
         lbl.set_max_width_chars(12)
         content.append(lbl)
 
-        # Click to launch
-        gesture = Gtk.GestureClick()
-        gesture.connect('pressed', lambda g, n, x, y: self._launch(pkg, name))
-        content.add_controller(gesture)
-
-        # Right-click for menu
-        menu_g = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
-        menu_g.connect('pressed', lambda g, n, x, y: self._show_card_menu(overlay, pkg, name))
-        content.add_controller(menu_g)
-
         # Wrap in overlay for menu button in top-right
         overlay = Gtk.Overlay()
         overlay.add_css_class('app-card')
         if pinned:
             overlay.add_css_class('pinned')
         overlay.set_child(content)
+
+        # Click to launch (on overlay so it captures the whole card)
+        gesture = Gtk.GestureClick()
+        gesture.connect('pressed', lambda g, n, x, y: self._launch(pkg, name))
+        overlay.add_controller(gesture)
+
+        # Right-click for menu
+        menu_g = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+        menu_g.connect('pressed', lambda g, n, x, y: self._show_card_menu(overlay, pkg, name))
+        overlay.add_controller(menu_g)
 
         # Menu button (≡) in top-right corner
         menu_btn = Gtk.MenuButton(icon_name='open-menu-symbolic')
@@ -1296,11 +1353,12 @@ class PhoneWindow(Adw.ApplicationWindow):
 
         try:
             proc = subprocess.Popen(
-                ['scrcpy', '--new-display', '-x',
-                 '--start-app=' + pkg],
+                ['scrcpy', '--new-display', '-x', '--start-app=' + pkg],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True)
+            self._scrcpy_procs.append(proc)
+            _log(f'scrcpy started with pid={proc.pid}')
 
             def poll_exit(p=proc, pk=pkg, nm=name) -> bool:
                 try:
@@ -1309,14 +1367,15 @@ class PhoneWindow(Adw.ApplicationWindow):
                     _log(f'scrcpy exited rc={rc} for {nm}: {err[:200]}')
                     GLib.idle_add(lambda n=nm: self._toast(f'{n}: exited (rc={rc})'))
                     self._launching.discard(pk)
+                    if p in self._scrcpy_procs:
+                        self._scrcpy_procs.remove(p)
+                    # Clean up virtual displays after scrcpy exits
+                    GLib.idle_add(self._cleanup_virtual_displays)
                     return False
                 except subprocess.TimeoutExpired:
                     return True
 
             GLib.timeout_add(200, poll_exit)
-            # Safety cleanup after 10s
-            GLib.timeout_add(10000, lambda p=pkg: (
-                self._launching.discard(p) or True) and False)
 
         except Exception as e:
             _log(f'launch error for {name}: {e}')
